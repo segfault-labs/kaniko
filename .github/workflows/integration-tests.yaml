@@ -60,12 +60,13 @@ jobs:
           driver: docker-container
           driver-opts: network=host # Allows buildx to access the local registry.
 
-      # The k8s tests run kaniko pods with hostNetwork, so they resolve names
-      # through the resolv.conf k3s hands to the kubelet. When the host's
-      # /etc/resolv.conf only lists a loopback resolver, k3s falls back to
-      # Google DNS, including 2001:4860:4860::8888, and GitHub-hosted runners
-      # have no IPv6 route ("network is unreachable"). Give k3s an explicit
-      # resolv.conf with the runner's real IPv4 upstream resolvers instead.
+      # With harden-runner the host's /etc/resolv.conf only lists a loopback
+      # resolver, so k3s falls back to Google DNS, including
+      # 2001:4860:4860::8888, and GitHub-hosted runners have no IPv6 route.
+      # Give k3s (and so CoreDNS) the runner's real IPv4 upstream resolvers.
+      # The kaniko test pods resolve through CoreDNS (see
+      # integration/k8s-job.yaml), because DNS sent straight from the host
+      # network to the Azure resolver is rejected on some runners.
       - name: Configure k3s DNS
         run: |
           set -euo pipefail

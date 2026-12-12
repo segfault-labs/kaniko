@@ -6,6 +6,11 @@ spec:
   template:
     spec:
       hostNetwork: true
+      # Resolve through CoreDNS instead of the node's resolv.conf. On
+      # GitHub-hosted runners with harden-runner, DNS sent straight from the
+      # host network to the upstream resolver is rejected (EPERM), while
+      # CoreDNS forwarding from the pod network works.
+      dnsPolicy: ClusterFirstWithHostNet
       containers:
       - name: kaniko
         image: localhost:5000/executor:latest
