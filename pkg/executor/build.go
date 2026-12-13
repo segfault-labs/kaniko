@@ -47,6 +47,7 @@ import (
 	"github.com/chainguard-dev/kaniko/pkg/snapshot"
 	"github.com/chainguard-dev/kaniko/pkg/timing"
 	"github.com/chainguard-dev/kaniko/pkg/util"
+	"github.com/chainguard-dev/kaniko/pkg/util/proc"
 	"github.com/google/go-containerregistry/pkg/v1/partial"
 )
 
@@ -57,6 +58,8 @@ const emptyTarSize = 1024
 var (
 	initializeConfig = initConfig
 	getFSFromImage   = util.GetFSFromImage
+	rootCleaner      = util.RootCleaner
+	inContainer      = proc.InContainer
 )
 
 type cachePusher func(*config.KanikoOptions, string, string, string) error
@@ -90,6 +93,17 @@ func newStageBuilder(args *dockerfile.BuildArgs, opts *config.KanikoOptions, sta
 	sourceImage, err := image_util.RetrieveSourceImage(stage, opts)
 	if err != nil {
 		return nil, err
+	}
+
+	// Layers of the base image are pushed unchanged, so extended attributes in
+	// them (file capabilities, POSIX ACLs) survive into the built image unless
+	// --strip-xattrs removes them here. A stage built on an earlier stage reads
+	// its base from /kaniko/stages, which was already built without them.
+	if opts.StripXattrs && !stage.BaseImageStoredLocally {
+		sourceImage, err = util.StripImageXattrs(sourceImage, opts.CompressionLevel)
+		if err != nil {
+			return nil, errors.Wrap(err, "removing extended attributes from base image")
+		}
 	}
 
 	imageConfig, err := initializeConfig(sourceImage, opts)
@@ -325,12 +339,51 @@ func (s *stageBuilder) build() error {
 	if shouldUnpack {
 		t := timing.Start("FS Unpacking")
 
+		// A failed extraction leaves what it had written, and some of it can
+		// come from a layer that was not verified: a layer's bytes are checked
+		// against its digest only when the layer has been read to its end. So
+		// the root is cleaned before every new attempt, whatever made the
+		// previous one fail, and the image is never extracted over what a
+		// failed attempt added to the root or changed in it. What a failed
+		// attempt deleted is not brought back. The root is looked at before
+		// the first attempt, and only when there can be another one. If the
+		// root cannot be cleaned, there is no other attempt and the build
+		// ends.
+		//
+		// Outside a container the root is the filesystem of the machine, and
+		// the cleaning would delete it. There the root is not cleaned, so
+		// there is no other attempt either: the first failure ends the build.
+		retries := s.opts.ImageFSExtractRetry
+		if retries > 0 && !inContainer() {
+			logrus.Warn("Kaniko is being run outside of a container: a failed extraction of the image is not retried, because the root filesystem would have to be deleted first")
+			retries = 0
+		}
+		var cleanRoot func() error
+		if retries > 0 {
+			var err error
+			if cleanRoot, err = rootCleaner(config.RootDir); err != nil {
+				return errors.Wrap(err, "preparing to retry the extraction of the image")
+			}
+		}
+		attempts := 0
+		var cleanErr error
 		retryFunc := func() error {
+			if attempts > 0 {
+				if cleanErr = cleanRoot(); cleanErr != nil {
+					// No error for util.Retry, so that it stops here.
+					return nil
+				}
+			}
+			attempts++
 			_, err := getFSFromImage(config.RootDir, s.image, util.ExtractFile)
 			return err
 		}
 
-		if err := util.Retry(retryFunc, s.opts.ImageFSExtractRetry, 1000); err != nil {
+		err := util.Retry(retryFunc, retries, 1000)
+		if cleanErr != nil {
+			return errors.Wrap(cleanErr, "cleaning the root filesystem after a failed extraction")
+		}
+		if err != nil {
 			return errors.Wrap(err, "failed to get filesystem from image")
 		}
 
@@ -691,6 +744,13 @@ func CalculateDependencies(stages []config.KanikoStage, opts *config.KanikoOptio
 // DoBuild executes building the Dockerfile
 func DoBuild(opts *config.KanikoOptions) (v1.Image, error) {
 	t := timing.Start("Total Build Time")
+	// Set this before anything is extracted: fetchExtraStages unpacks the images
+	// of COPY --from=<image> before the first stage builder exists.
+	util.SetStripXattrs(opts.StripXattrs)
+	// Layers rewritten by an earlier run in a reused container are not needed.
+	if err := util.RemoveXattrStripFiles(); err != nil {
+		logrus.Warnf("Unable to remove the layers rewritten by an earlier run: %s", err)
+	}
 	digestToCacheKey := make(map[string]string)
 	stageIdxToDigest := make(map[string]string)
 

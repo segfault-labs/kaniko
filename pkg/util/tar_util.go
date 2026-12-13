@@ -29,8 +29,8 @@ import (
 	"syscall"
 
 	"github.com/chainguard-dev/kaniko/pkg/config"
-	"github.com/docker/docker/pkg/archive"
-	"github.com/docker/docker/pkg/system"
+	"github.com/moby/go-archive"
+	"github.com/moby/go-archive/compression"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 )
@@ -147,15 +147,37 @@ const (
 	securityCapabilityXattr = "security.capability"
 )
 
+// logStrippedXattrs reports the xattr and ACL records that --strip-xattrs is
+// leaving out on path. Only security.capability is ever applied to the
+// filesystem (and so only it would be kept without the flag), so that one is
+// logged at info level; the other records were never applied and are logged at
+// debug level.
+func logStrippedXattrs(path string, names []string) {
+	if len(names) == 0 {
+		return
+	}
+	for _, n := range names {
+		if n == paxXattrPrefix+securityCapabilityXattr {
+			logrus.Infof("Not applying %s on %s (--strip-xattrs)", securityCapabilityXattr, path)
+			return
+		}
+	}
+	logrus.Debugf("Not applying extended attributes %v on %s (--strip-xattrs)", names, path)
+}
+
 // writeSecurityXattrToTarFile writes security.capability
-// xattrs from a tar header to filesystem
+// xattrs from a tar header to filesystem, unless --strip-xattrs is set.
 func writeSecurityXattrToTarFile(path string, hdr *tar.Header) error {
+	if StripXattrs() {
+		logStrippedXattrs(path, xattrRecordNames(hdr))
+		return nil
+	}
 	if hdr.Xattrs == nil {
 		return nil
 	}
 	if capability, ok := hdr.Xattrs[securityCapabilityXattr]; ok {
-		err := system.Lsetxattr(path, securityCapabilityXattr, []byte(capability), 0)
-		if err != nil && !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, system.ErrNotSupportedPlatform) {
+		err := lsetxattr(path, securityCapabilityXattr, []byte(capability), 0)
+		if err != nil && !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, errNotSupportedPlatform) {
 			return errors.Wrapf(err, "failed to write %q attribute to %q", securityCapabilityXattr, path)
 		}
 	}
@@ -168,11 +190,15 @@ func readSecurityXattrToTarHeader(path string, hdr *tar.Header) error {
 	if hdr.Xattrs == nil {
 		hdr.Xattrs = make(map[string]string)
 	}
-	capability, err := system.Lgetxattr(path, securityCapabilityXattr)
-	if err != nil && !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, system.ErrNotSupportedPlatform) {
+	capability, err := lgetxattr(path, securityCapabilityXattr)
+	if err != nil && !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, errNotSupportedPlatform) {
 		return errors.Wrapf(err, "failed to read %q attribute from %q", securityCapabilityXattr, path)
 	}
 	if capability != nil {
+		if StripXattrs() {
+			logrus.Infof("Not recording %s from %s in the layer (--strip-xattrs)", securityCapabilityXattr, path)
+			return nil
+		}
 		hdr.Xattrs[securityCapabilityXattr] = string(capability)
 	}
 	return nil
@@ -234,14 +260,14 @@ func UnpackLocalTarArchive(path, dest string) ([]string, error) {
 			return nil, err
 		}
 		defer file.Close()
-		if compressionLevel == archive.Gzip {
+		if compressionLevel == compression.Gzip {
 			gzr, err := gzip.NewReader(file)
 			if err != nil {
 				return nil, err
 			}
 			defer gzr.Close()
 			return UnTar(gzr, dest)
-		} else if compressionLevel == archive.Bzip2 {
+		} else if compressionLevel == compression.Bzip2 {
 			bzr := bzip2.NewReader(file)
 			return UnTar(bzr, dest)
 		}
@@ -264,7 +290,7 @@ func IsFileLocalTarArchive(src string) bool {
 	return compressed || uncompressed
 }
 
-func fileIsCompressedTar(src string) (bool, archive.Compression) {
+func fileIsCompressedTar(src string) (bool, compression.Compression) {
 	r, err := os.Open(src)
 	if err != nil {
 		return false, -1
@@ -274,7 +300,7 @@ func fileIsCompressedTar(src string) (bool, archive.Compression) {
 	if err != nil {
 		return false, -1
 	}
-	compressionLevel := archive.DetectCompression(buf)
+	compressionLevel := compression.Detect(buf)
 	return (compressionLevel > 0), compressionLevel
 }
 

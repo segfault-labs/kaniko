@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -34,10 +35,10 @@ import (
 	"github.com/chainguard-dev/kaniko/pkg/config"
 	"github.com/chainguard-dev/kaniko/pkg/timing"
 	securejoin "github.com/cyphar/filepath-securejoin"
-	"github.com/docker/docker/pkg/archive"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/karrick/godirwalk"
 	"github.com/moby/buildkit/frontend/dockerfile/dockerignore"
+	"github.com/moby/go-archive"
 	"github.com/moby/patternmatcher"
 	otiai10Cpy "github.com/otiai10/copy"
 	"github.com/pkg/errors"
@@ -57,6 +58,59 @@ const (
 type IgnoreListEntry struct {
 	Path            string
 	PrefixMatchOnly bool
+	// Literal says that Path is a path as it is, and not a pattern. Path is
+	// otherwise matched one component at a time with filepath.Match. A mount
+	// point is ignored under its own name, whatever characters the name
+	// holds, so its entry is literal.
+	Literal bool
+}
+
+// pattern returns the path of the entry as hasCleanedFilepathPrefix takes a
+// prefix: a pattern for filepath.Match in each of its components.
+func (e IgnoreListEntry) pattern() string {
+	if !e.Literal || !strings.ContainsAny(e.Path, `\*?[`) {
+		return e.Path
+	}
+	// Escape what filepath.Match reads as part of a pattern, so that the
+	// result matches Path and nothing else.
+	var b strings.Builder
+	for i := 0; i < len(e.Path); i++ {
+		switch e.Path[i] {
+		case '\\', '*', '?', '[':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(e.Path[i])
+	}
+	return b.String()
+}
+
+// ignores reports whether the entry ignores the cleaned path: path is the
+// path of the entry or is below it, and only below it for an entry that
+// matches as a prefix only.
+func (e IgnoreListEntry) ignores(path string) bool {
+	return hasCleanedFilepathPrefix(path, e.pattern(), e.PrefixMatchOnly)
+}
+
+// isBelow reports whether the path of the entry is below the cleaned path dir,
+// or is dir itself for an entry that does not match as a prefix only. Then dir
+// leads to what the entry ignores. The components of dir are names, and are
+// not read as patterns.
+func (e IgnoreListEntry) isBelow(dir string) bool {
+	dirArray := strings.Split(dir, "/")
+	patternArray := strings.Split(e.pattern(), "/")
+	if len(patternArray) < len(dirArray) {
+		return false
+	}
+	if e.PrefixMatchOnly && len(patternArray) == len(dirArray) {
+		return false
+	}
+	for index := range dirArray {
+		m, err := filepath.Match(patternArray[index], dirArray[index])
+		if err != nil || !m {
+			return false
+		}
+	}
+	return true
 }
 
 var defaultIgnoreList = []IgnoreListEntry{
@@ -108,17 +162,13 @@ func IgnoreList() []IgnoreListEntry {
 }
 
 func AddToIgnoreList(entry IgnoreListEntry) {
-	ignorelist = append(ignorelist, IgnoreListEntry{
-		Path:            filepath.Clean(entry.Path),
-		PrefixMatchOnly: entry.PrefixMatchOnly,
-	})
+	entry.Path = filepath.Clean(entry.Path)
+	ignorelist = append(ignorelist, entry)
 }
 
 func AddToDefaultIgnoreList(entry IgnoreListEntry) {
-	defaultIgnoreList = append(defaultIgnoreList, IgnoreListEntry{
-		Path:            filepath.Clean(entry.Path),
-		PrefixMatchOnly: entry.PrefixMatchOnly,
-	})
+	entry.Path = filepath.Clean(entry.Path)
+	defaultIgnoreList = append(defaultIgnoreList, entry)
 }
 
 func IncludeWhiteout() FSOpt {
@@ -172,70 +222,103 @@ func GetFSFromLayers(root string, layers []v1.Layer, opts ...FSOpt) ([]string, e
 			logrus.Tracef("Extracting layer %d", i)
 		}
 
-		r, err := l.Uncompressed()
+		files, err := extractLayer(root, i, l, cfg)
 		if err != nil {
 			return nil, err
 		}
-		defer r.Close()
+		extractedFiles = append(extractedFiles, files...)
+	}
+	return extractedFiles, nil
+}
 
-		tr := tar.NewReader(r)
-		for {
-			hdr, err := tr.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
+// extractLayer extracts a single layer into root.
+//
+// The layer reader is opened and closed within this function, deliberately:
+// go-containerregistry v0.21.6 and later gate concurrent blob fetches behind a
+// pullLimiter with a small fixed number of slots (defaultJobs = 4), and a slot
+// is only returned when the reader is closed. Holding every layer's reader open
+// until the whole image had been unpacked leaked a slot per layer, so from the
+// fifth layer onwards Uncompressed() blocked forever on limiter.acquire with no
+// deadline. Keeping the reader scoped to one layer returns each slot before the
+// next layer is fetched.
+//
+// The layer is verified after it has been extracted, not before: when this
+// function returns an error, files of the layer may already be in root, and the
+// caller must not go on to use them.
+func extractLayer(root string, i int, l v1.Layer, cfg *FSConfig) ([]string, error) {
+	r, err := l.Uncompressed()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
 
-			if err != nil {
-				return nil, errors.Wrap(err, fmt.Sprintf("error reading tar %d", i))
-			}
-
-			cleanedName := filepath.Clean(hdr.Name)
-			if cleanedName == ".." || strings.HasPrefix(cleanedName, "../") {
-				return nil, fmt.Errorf("tar entry %q is not allowed: references parent directory", hdr.Name)
-			}
-			path := filepath.Join(root, cleanedName)
-			base := filepath.Base(path)
-
-			if strings.HasPrefix(base, archive.WhiteoutPrefix) {
-				// SecureJoin resolves symlinks and ensures the result stays
-				// within root, which is needed because this code path calls
-				// os.RemoveAll.
-				securePath, err := securejoin.SecureJoin(root, cleanedName)
-				if err != nil {
-					return nil, fmt.Errorf("resolving whiteout path for %q: %w", hdr.Name, err)
-				}
-				dir := filepath.Dir(securePath)
-				logrus.Tracef("Whiting out %s", securePath)
-
-				name := strings.TrimPrefix(base, archive.WhiteoutPrefix)
-				path := filepath.Join(dir, name)
-
-				if CheckCleanedPathAgainstIgnoreList(path) {
-					logrus.Tracef("Not deleting %s, as it's ignored", path)
-					continue
-				}
-				if childDirInIgnoreList(path) {
-					logrus.Tracef("Not deleting %s, as it contains a ignored path", path)
-					continue
-				}
-
-				if err := os.RemoveAll(path); err != nil {
-					return nil, errors.Wrapf(err, "removing whiteout %s", hdr.Name)
-				}
-
-				if !cfg.includeWhiteout {
-					logrus.Trace("Not including whiteout files")
-					continue
-				}
-
-			}
-
-			if err := cfg.extractFunc(root, hdr, cleanedName, tr); err != nil {
-				return nil, err
-			}
-
-			extractedFiles = append(extractedFiles, filepath.Join(root, cleanedName))
+	extractedFiles := []string{}
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
 		}
+
+		if err != nil {
+			return nil, errors.Wrap(err, fmt.Sprintf("error reading tar %d", i))
+		}
+
+		cleanedName := filepath.Clean(hdr.Name)
+		if cleanedName == ".." || strings.HasPrefix(cleanedName, "../") {
+			return nil, fmt.Errorf("tar entry %q is not allowed: references parent directory", hdr.Name)
+		}
+		path := filepath.Join(root, cleanedName)
+		base := filepath.Base(path)
+
+		if strings.HasPrefix(base, archive.WhiteoutPrefix) {
+			// SecureJoin resolves symlinks and ensures the result stays
+			// within root, which is needed because this code path calls
+			// os.RemoveAll.
+			securePath, err := securejoin.SecureJoin(root, cleanedName)
+			if err != nil {
+				return nil, fmt.Errorf("resolving whiteout path for %q: %w", hdr.Name, err)
+			}
+			dir := filepath.Dir(securePath)
+			logrus.Tracef("Whiting out %s", securePath)
+
+			name := strings.TrimPrefix(base, archive.WhiteoutPrefix)
+			path := filepath.Join(dir, name)
+
+			if CheckCleanedPathAgainstIgnoreList(path) {
+				logrus.Tracef("Not deleting %s, as it's ignored", path)
+				continue
+			}
+			if childDirInIgnoreList(path) {
+				logrus.Tracef("Not deleting %s, as it contains a ignored path", path)
+				continue
+			}
+
+			if err := os.RemoveAll(path); err != nil {
+				return nil, errors.Wrapf(err, "removing whiteout %s", hdr.Name)
+			}
+
+			if !cfg.includeWhiteout {
+				logrus.Trace("Not including whiteout files")
+				continue
+			}
+
+		}
+
+		if err := cfg.extractFunc(root, hdr, cleanedName, tr); err != nil {
+			return nil, err
+		}
+
+		extractedFiles = append(extractedFiles, filepath.Join(root, cleanedName))
+	}
+
+	// The tar reader stops at the end of the archive, which can come before
+	// the end of the layer. The size and the digest of a pulled layer, and the
+	// checksum of its compression, are only checked when the reader reaches
+	// its end, so read what is left: without this, a layer whose bytes do not
+	// match its digest is extracted without an error.
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return nil, fmt.Errorf("verifying layer %d: %w", i, err)
 	}
 	return extractedFiles, nil
 }
@@ -281,8 +364,9 @@ func isExist(path string) bool {
 
 // childDirInIgnoreList returns true if there is a child file or directory of the path in the ignorelist
 func childDirInIgnoreList(path string) bool {
+	path = filepath.Clean(path)
 	for _, d := range ignorelist {
-		if HasFilepathPrefix(d.Path, path, d.PrefixMatchOnly) {
+		if d.isBelow(path) {
 			return true
 		}
 	}
@@ -322,13 +406,17 @@ func ExtractFile(dest string, hdr *tar.Header, cleanedName string, tr io.Reader)
 	// creating self-referential symlink loops (e.g. dash -> dash).
 	secureDir, err := securejoin.SecureJoin(dest, filepath.Dir(cleanedName))
 	if err != nil {
-		// During layer extraction, symlink chains may be incomplete,
-		// causing ELOOP. Fall back to the lexical path — the OS will
-		// encounter the same resolution failure if the path is used.
 		if !errors.Is(err, syscall.ELOOP) {
 			return fmt.Errorf("resolving path for %q: %w", hdr.Name, err)
 		}
-		secureDir = filepath.Join(dest, filepath.Dir(cleanedName))
+		// The parent path contains a symlink loop, so it cannot be securely
+		// resolved. Skip the entry rather than falling back to an unresolved
+		// lexical path: the OS could dereference an escaping symlink in that
+		// path and write outside dest (PSEC-1492). Skipping (vs erroring) mirrors
+		// the ignore-list skip below and keeps one pathological entry from
+		// aborting the whole image build, while staying fail-closed.
+		logrus.Warnf("Skipping %q: parent path cannot be securely resolved (symlink loop)", hdr.Name)
+		return nil
 	}
 	path := filepath.Join(secureDir, filepath.Base(cleanedName))
 	base := filepath.Base(path)
@@ -353,7 +441,7 @@ func ExtractFile(dest string, hdr *tar.Header, cleanedName string, tr io.Reader)
 		// It's possible a file is in the tar before its directory,
 		// or a file was copied over a directory prior to now
 		fi, err := os.Stat(dir)
-		if os.IsNotExist(err) || !fi.IsDir() {
+		if err != nil || !fi.IsDir() {
 			logrus.Debugf("Base %s for file %s does not exist. Creating.", base, path)
 
 			if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -393,6 +481,18 @@ func ExtractFile(dest string, hdr *tar.Header, cleanedName string, tr io.Reader)
 		currFile.Close()
 	case tar.TypeDir:
 		logrus.Tracef("Creating dir %s", path)
+		// If a symlink already exists at this exact path (e.g. an earlier
+		// escaping symlink entry of the same name), remove it before creating
+		// the directory. MkdirAllWithPermissions stats the path and would
+		// otherwise follow the symlink and chown/chmod its target outside dest
+		// (PSEC-1492). Mirror the delete-before-write the other branches do, but
+		// only for a symlink: a pre-existing real directory is left intact so
+		// its already-extracted contents are preserved.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if err := os.Remove(path); err != nil {
+				return errors.Wrapf(err, "error removing symlink %s to make way for new directory", path)
+			}
+		}
 		if err := MkdirAllWithPermissions(path, mode, int64(uid), int64(gid)); err != nil {
 			return err
 		}
@@ -407,6 +507,29 @@ func ExtractFile(dest string, hdr *tar.Header, cleanedName string, tr io.Reader)
 			logrus.Tracef("Skipping link from %s to %s because %s is ignored", hdr.Linkname, path, hdr.Linkname)
 			return nil
 		}
+		cleanedLink := filepath.Clean(hdr.Linkname)
+		if cleanedLink == ".." || strings.HasPrefix(cleanedLink, "../") {
+			return fmt.Errorf("hardlink target %q is not allowed: references parent directory", hdr.Linkname)
+		}
+		link, err := securejoin.SecureJoin(dest, hdr.Linkname)
+		if err != nil {
+			return fmt.Errorf("invalid hardlink target %q: %w", hdr.Linkname, err)
+		}
+		// The ignore-list check above sees Linkname as written, but SecureJoin
+		// follows symlinks, so a symlink extracted earlier can route the target
+		// into an ignored path such as /kaniko. Check the resolved target too.
+		// As with the entry's own path, an ignored dest (an image extracted
+		// into /kaniko/<name> for COPY --from) is exempt. Both checks and the
+		// resolution run before anything at path is removed, so a skipped or
+		// rejected link leaves the existing entry alone.
+		absLink, err := filepath.Abs(link)
+		if err != nil {
+			return err
+		}
+		if CheckCleanedPathAgainstIgnoreList(absLink) && !checkIgnoreListRoot(dest) {
+			logrus.Warnf("Skipping hardlink %s: its target %s resolves to ignored path %s", hdr.Name, hdr.Linkname, absLink)
+			return nil
+		}
 		// The base directory for a link may not exist before it is created.
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -418,30 +541,33 @@ func ExtractFile(dest string, hdr *tar.Header, cleanedName string, tr io.Reader)
 				return errors.Wrapf(err, "error removing %s to make way for new link", hdr.Name)
 			}
 		}
-		cleanedLink := filepath.Clean(hdr.Linkname)
-		if cleanedLink == ".." || strings.HasPrefix(cleanedLink, "../") {
-			return fmt.Errorf("hardlink target %q is not allowed: references parent directory", hdr.Linkname)
-		}
-		link, err := securejoin.SecureJoin(dest, hdr.Linkname)
-		if err != nil {
-			return fmt.Errorf("invalid hardlink target %q: %w", hdr.Linkname, err)
-		}
 		if err := os.Link(link, path); err != nil {
 			return err
 		}
 
 	case tar.TypeSymlink:
 		logrus.Tracef("Symlink from %s to %s", hdr.Linkname, path)
-		// Resolve the symlink target relative to the entry's parent directory
-		// to get the effective path from the extraction root, then verify it
-		// stays within the destination.
-		effectivePath := filepath.Clean(filepath.Join(filepath.Dir(cleanedName), hdr.Linkname))
-		if filepath.IsAbs(hdr.Linkname) {
-			effectivePath = filepath.Clean(hdr.Linkname)
-		}
-		if effectivePath == ".." || strings.HasPrefix(effectivePath, "../") {
-			return fmt.Errorf("symlink target %q resolves outside destination", hdr.Linkname)
-		}
+		// Do not validate or rewrite the symlink target. Extracting a symlink
+		// only writes the target *string* to disk at "path", which is already
+		// confined to dest by the SecureJoin on the parent directory above —
+		// creating the link never traverses anywhere itself. Rejecting targets
+		// here (added with the GHSA-6rxq-q92g-4rmf fix) broke legitimate base
+		// images whose symlinks use more ".." than their depth, e.g.
+		// amazoncorretto's
+		// cacerts -> ../../../../../../../../../../etc/pki/java/cacerts.
+		//
+		// Containment of an escaping symlink is enforced at WRITE time, not by
+		// checking the target string:
+		//   - When a later entry has this symlink as a *parent* component,
+		//     SecureJoin on that entry's parent resolves and clamps it within
+		//     dest (see above).
+		//   - When a later entry reuses this exact name, the TypeReg/TypeLink/
+		//     TypeSymlink branches delete the existing entry first, and the
+		//     TypeDir branch removes a pre-existing symlink before MkdirAll, so
+		//     the write never follows it outside dest.
+		// When a later entry's parent cannot be securely resolved (a symlink
+		// loop, ELOOP above), that entry is skipped rather than written through
+		// an unresolved lexical path, so it is never written outside dest.
 		// The base directory for a symlink may not exist before it is created.
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -477,7 +603,7 @@ func IsInIgnoreList(path string) bool {
 
 func CheckCleanedPathAgainstProvidedIgnoreList(path string, wl []IgnoreListEntry) bool {
 	for _, wl := range ignorelist {
-		if hasCleanedFilepathPrefix(path, wl.Path, wl.PrefixMatchOnly) {
+		if wl.ignores(path) {
 			return true
 		}
 	}
@@ -506,6 +632,9 @@ func checkIgnoreListRoot(root string) bool {
 // (1)(2)(3)   (4)   (5)      (6)      (7)   (8) (9)   (10)         (11)
 // Where (5) is the mount point relative to the process's root
 // From: https://www.kernel.org/doc/Documentation/filesystems/proc.txt
+//
+// A mount point is ignored under its own name: the kernel's escapes are
+// undone, and the name is not read as a pattern.
 func DetectFilesystemIgnoreList(path string) error {
 	logrus.Trace("Detecting filesystem ignore list")
 	f, err := os.Open(path)
@@ -528,11 +657,13 @@ func DetectFilesystemIgnoreList(path string) error {
 			}
 			continue
 		}
-		if lineArr[4] != config.RootDir {
-			logrus.Tracef("Adding ignore list entry %s from line: %s", lineArr[4], line)
+		mountPoint := unescapeMountPath(lineArr[4])
+		if mountPoint != config.RootDir {
+			logrus.Tracef("Adding ignore list entry %s from line: %s", mountPoint, line)
 			AddToIgnoreList(IgnoreListEntry{
-				Path:            lineArr[4],
+				Path:            mountPoint,
 				PrefixMatchOnly: false,
+				Literal:         true,
 			})
 		}
 		if err == io.EOF {
@@ -543,17 +674,43 @@ func DetectFilesystemIgnoreList(path string) error {
 	return nil
 }
 
+// unescapeMountPath returns a path of /proc/self/mountinfo as it is in the
+// filesystem. The kernel writes a space, a tab, a newline and a backslash of a
+// path as a backslash and the three octal digits of the character's code, so
+// that a path is one field of the line.
+func unescapeMountPath(path string) string {
+	if !strings.Contains(path, `\`) {
+		return path
+	}
+	var b strings.Builder
+	for i := 0; i < len(path); i++ {
+		if path[i] == '\\' && i+3 < len(path) {
+			if c, err := strconv.ParseUint(path[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(c))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
+}
+
 // RelativeFiles returns a list of all files at the filepath relative to root
+//
+// A path on the ignore list is left out, unless it is below root: a build
+// context is usually a mount, and so on the ignore list itself. The root is a
+// path as it is, and not a pattern.
 func RelativeFiles(fp string, root string) ([]string, error) {
 	var files []string
 	fullPath := filepath.Join(root, fp)
-	cleanedRoot := filepath.Clean(root)
+	rootEntry := IgnoreListEntry{Path: filepath.Clean(root), Literal: true}
 	logrus.Debugf("Getting files and contents at root %s for %s", root, fullPath)
 	err := filepath.Walk(fullPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if CheckCleanedPathAgainstIgnoreList(path) && !hasCleanedFilepathPrefix(filepath.Clean(path), cleanedRoot, false) {
+		if CheckCleanedPathAgainstIgnoreList(path) && !rootEntry.ignores(filepath.Clean(path)) {
 			return nil
 		}
 		relPath, err := filepath.Rel(root, path)
@@ -657,11 +814,14 @@ func CreateFile(path string, reader io.Reader, perm os.FileMode, uid uint32, gid
 }
 
 // AddVolumePath adds the given path to the volume ignorelist.
+//
+// The path is a path as it is, and not a pattern.
 func AddVolumePathToIgnoreList(path string) {
 	logrus.Infof("Adding volume %s to ignorelist", path)
 	AddToIgnoreList(IgnoreListEntry{
 		Path:            path,
 		PrefixMatchOnly: true,
+		Literal:         true,
 	})
 	volumes = append(volumes, path)
 }
@@ -840,8 +1000,11 @@ func getExcludedFiles(dockerfilePath, buildcontext string) ([]string, error) {
 
 // ExcludesFile returns true if the file context specified this file should be ignored.
 // Usually this is specified via .dockerignore
+//
+// The root of the context is a path as it is, and not a pattern.
 func (c FileContext) ExcludesFile(path string) bool {
-	if HasFilepathPrefix(path, c.Root, false) {
+	rootEntry := IgnoreListEntry{Path: filepath.Clean(c.Root), Literal: true}
+	if rootEntry.ignores(filepath.Clean(path)) {
 		var err error
 		path, err = filepath.Rel(c.Root, path)
 		if err != nil {

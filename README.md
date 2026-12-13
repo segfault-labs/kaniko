@@ -147,6 +147,7 @@ expect - see [Known Issues](#known-issues).
       - [Flag `--ignore-path`](#flag---ignore-path)
       - [Flag `--image-fs-extract-retry`](#flag---image-fs-extract-retry)
       - [Flag `--image-download-retry`](#flag---image-download-retry)
+      - [Flag `--strip-xattrs`](#flag---strip-xattrs)
     - [Debug Image](#debug-image)
   - [Security](#security)
     - [Verifying Signed Kaniko Images](#verifying-signed-kaniko-images)
@@ -704,10 +705,10 @@ well-known Azure environmental information.
 
 To configure credentials, you will need to do the following:
 
-1. Update the `credStore` section of `config.json`:
+1. Update the `credsStore` section of `config.json`:
 
 ```json
-{ "credsStore": "acr" }
+{ "credsStore": "acr-env" }
 ```
 
 A downside of this approach is that ACR authentication will be used for all
@@ -1004,6 +1005,39 @@ _Note: Depending on the built image, the media type of the image manifest might
 be either `application/vnd.oci.image.manifest.v1+json` or
 `application/vnd.docker.distribution.manifest.v2+json`._
 
+#### Flag `--strip-xattrs`
+
+Drop extended attributes (file capabilities such as `security.capability`,
+and POSIX ACLs) from the base image layers and from the files that build steps
+and `COPY --from` write. Set to false by default, which keeps them, as Docker,
+BuildKit and containerd do.
+
+A layer can carry a capability or an ACL in `SCHILY.xattr.*` and `SCHILY.acl.*`
+PAX records. Those builders apply the records when they unpack an image, so a
+base image can set a capability or an ACL that shows up in neither the file mode
+nor a plain `tar -tv` listing. Because kaniko pushes the layers of the base
+image unchanged, they carry through to the built image. With this flag kaniko
+reads each base image layer once and rewrites any layer that has such records:
+
+- Layers without the records keep their digests. Rewritten layers get new
+  digests, so they no longer share a blob with the base image, and `--cache`
+  keys that depend on the base image digest change for a base that is rewritten.
+- Rewritten layers are compressed with `--compression-level`. A layer with an
+  uncompressed media type is written with the matching compressed type.
+- Foreign (non-distributable) layers are left alone. A stage built on an earlier
+  stage is not scanned again.
+- The rewritten layers are kept in a temporary directory under the kaniko
+  directory until the image is pushed, and removed afterwards.
+- A base layer that Go's `archive/tar` cannot parse makes the build fail up
+  front, including a build that would never have unpacked that layer.
+
+This changes images that rely on file capabilities. For example `ping` in
+`ubi8`, and `quay.io/podman/stable` and `quay.io/buildah/stable`, which set
+`cap_setuid` on `newuidmap` and `cap_setgid` on `newgidmap` (rootless podman
+fails in an image built `FROM` them), lose their capabilities with this flag.
+Installing a package that ships a file capability, or a `RUN setcap` step, is
+affected in the same way. Leave the flag off for such images.
+
 #### Flag `--push-ignore-immutable-tag-errors`
 
 Set this boolean flag to `true` if you want the Kaniko process to exit with
@@ -1190,7 +1224,14 @@ snapshot. Set it multiple times for multiple ignore paths.
 #### Flag `--image-fs-extract-retry`
 
 Set this flag to the number of retries that should happen for the extracting an
-image filesystem. Defaults to `0`.
+image filesystem. Defaults to `0`. Before each retry kaniko deletes the root
+filesystem, except the ignored paths and the directories that lead to them, so
+that the image is not extracted over what the failed attempt left behind. This
+also deletes the files of the executor image that are outside the ignored
+paths, such as a build context that was copied into the image and not mounted.
+When kaniko does not find itself in a container (it then runs only with
+`--force`), it does not delete the root filesystem, and so it does not retry: a
+failed extraction ends the build.
 
 #### Flag `--image-download-retry`
 
