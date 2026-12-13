@@ -60,5 +60,28 @@ jobs:
           driver: docker-container
           driver-opts: network=host # Allows buildx to access the local registry.
 
+      # With harden-runner the host's /etc/resolv.conf only lists a loopback
+      # resolver, so k3s falls back to Google DNS, including
+      # 2001:4860:4860::8888, and GitHub-hosted runners have no IPv6 route.
+      # Give k3s (and so CoreDNS) the runner's real IPv4 upstream resolvers.
+      # The kaniko test pods resolve through CoreDNS (see
+      # integration/k8s-job.yaml), because DNS sent straight from the host
+      # network to the Azure resolver is rejected on some runners.
+      - name: Configure k3s DNS
+        run: |
+          set -euo pipefail
+          echo "==> /etc/resolv.conf"; cat /etc/resolv.conf || true
+          echo "==> /run/systemd/resolve/resolv.conf"; cat /run/systemd/resolve/resolv.conf || true
+          servers=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2}' \
+            /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null | awk '!seen[$0]++' || true)
+          # 168.63.129.16 is the Azure-provided resolver every GitHub-hosted runner has.
+          [ -n "${servers}" ] || servers="168.63.129.16"
+          { for s in ${servers}; do echo "nameserver ${s}"; done; } | sudo tee /etc/k3s-resolv.conf
+          sudo mkdir -p /etc/rancher/k3s
+          echo "resolv-conf: /etc/k3s-resolv.conf" | sudo tee /etc/rancher/k3s/config.yaml
+
       - run: make install-container-diff k3s-setup
+      - name: Show the resolv.conf k3s pods get
+        if: ${{ always() }}
+        run: sudo cat /var/lib/rancher/k3s/agent/etc/resolv.conf /etc/k3s-resolv.conf 2>/dev/null || true
       - run: make ${{ matrix.make-target }}
